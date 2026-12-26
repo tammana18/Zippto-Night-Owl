@@ -172,6 +172,35 @@ analysis_orders = orders[
     (orders["created_at_ist"] >= launch)
 ].copy()
 
+# Attach experiment assignment to each customer's delivered orders.
+# Keep unassigned customers visible so the filter does not silently drop orders.
+assignment_for_filter = assignment.copy()
+assignment_for_filter["assigned_at"] = pd.to_datetime(
+    assignment_for_filter["assigned_at"], errors="coerce"
+)
+assignment_for_filter = assignment_for_filter[
+    assignment_for_filter["assigned_at"] >= launch.tz_localize(None)
+].drop_duplicates(subset="customer_id", keep="first")
+
+analysis_orders = analysis_orders.merge(
+    assignment_for_filter[["customer_id", "experiment_group"]],
+    on="customer_id",
+    how="left"
+)
+analysis_orders["experiment_group"] = (
+    analysis_orders["experiment_group"].fillna("Unassigned")
+)
+
+# Reusable time dimensions for dashboard filters.
+analysis_orders["week"] = (
+    analysis_orders["created_at_ist"].dt.strftime("%G-W%V")
+)
+analysis_orders["hour_band"] = np.where(
+    analysis_orders["is_night"],
+    "Night (00:00-03:59)",
+    "Day (04:00-23:59)"
+)
+
 min_date = analysis_orders["created_at_ist"].min().date()
 max_date = analysis_orders["created_at_ist"].max().date()
 
@@ -196,6 +225,29 @@ selected_city = st.sidebar.selectbox(
     cities
 )
 
+weeks = ["All Weeks"] + sorted(
+    analysis_orders["week"].dropna().unique().tolist()
+)
+selected_week = st.sidebar.selectbox("Select week", weeks)
+
+hour_bands = [
+    "All Hours",
+    "Night (00:00-03:59)",
+    "Day (04:00-23:59)"
+]
+selected_hour_band = st.sidebar.selectbox(
+    "Select hour band",
+    hour_bands
+)
+
+experiment_groups = ["All Groups"] + sorted(
+    analysis_orders["experiment_group"].dropna().unique().tolist()
+)
+selected_experiment_group = st.sidebar.selectbox(
+    "Select experiment group",
+    experiment_groups
+)
+
 filtered = analysis_orders[
     (analysis_orders["created_at_ist"].dt.date >= start_date) &
     (analysis_orders["created_at_ist"].dt.date <= end_date)
@@ -203,6 +255,17 @@ filtered = analysis_orders[
 
 if selected_city != "All Cities":
     filtered = filtered[filtered["city"] == selected_city]
+
+if selected_week != "All Weeks":
+    filtered = filtered[filtered["week"] == selected_week]
+
+if selected_hour_band != "All Hours":
+    filtered = filtered[filtered["hour_band"] == selected_hour_band]
+
+if selected_experiment_group != "All Groups":
+    filtered = filtered[
+        filtered["experiment_group"] == selected_experiment_group
+    ]
 
 night = filtered[filtered["is_night"]].copy()
 day = filtered[~filtered["is_night"]].copy()
@@ -456,7 +519,7 @@ st.header("03 | City-wise Night Performance")
 
 city_rows = []
 
-for city, group in analysis_orders.groupby("city"):
+for city, group in filtered.groupby("city"):
 
     city_night = group[group["is_night"]].copy()
 
@@ -496,7 +559,13 @@ for city, group in analysis_orders.groupby("city"):
         "CM per Night Order": city_cm
     })
 
-city_data = pd.DataFrame(city_rows)
+city_data = pd.DataFrame(
+    city_rows,
+    columns=[
+        "City", "Night Orders", "Night GMV",
+        "Fixed Store Cost", "CM per Night Order"
+    ]
+)
 
 if selected_city != "All Cities":
     city_data = city_data[
@@ -608,7 +677,7 @@ all_refunds = orders[
 ].copy()
 
 original_map = (
-    analysis_orders.groupby("order_id")["is_night"].first()
+    filtered.groupby("order_id")["is_night"].first()
 )
 
 all_refunds["original_order_id"] = (
@@ -632,8 +701,8 @@ refund_rows["period"] = np.where(
 refund_summary = []
 
 for label, base in [
-    ("Day", analysis_orders[~analysis_orders["is_night"]]),
-    ("Night", analysis_orders[analysis_orders["is_night"]])
+    ("Day", filtered[~filtered["is_night"]]),
+    ("Night", filtered[filtered["is_night"]])
 ]:
     refunds = refund_rows[refund_rows["period"] == label]
 
@@ -681,6 +750,10 @@ st.dataframe(
 
 st.divider()
 st.header("06 | Free Delivery Experiment")
+st.caption(
+    "Experiment comparison uses the full eligible randomized cohort; "
+    "the sidebar experiment-group filter applies to the main dashboard metrics."
+)
 
 assignment["assigned_at"] = pd.to_datetime(
     assignment["assigned_at"]
@@ -788,9 +861,12 @@ if {"control", "free_delivery"}.issubset(
 st.divider()
 st.header("07 | Executive Business Insights")
 
-worst_city = city_data.sort_values(
-    "CM per Night Order"
-).iloc[0]
+if not city_data.empty:
+    worst_city_name = city_data.sort_values(
+        "CM per Night Order"
+    ).iloc[0]["City"]
+else:
+    worst_city_name = "No matching city for the selected filters"
 
 st.markdown(
     f"""
@@ -807,7 +883,7 @@ st.markdown(
     f"""
     <div class="insight">
     <b>City to investigate</b><br>
-    {worst_city['City']} has the lowest city-level night
+    {worst_city_name} has the lowest city-level night
     contribution margin per order in the displayed city results.
     </div>
     """,
